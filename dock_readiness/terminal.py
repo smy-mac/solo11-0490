@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timedelta
 import json
+from threading import Event
 
 from . import handover
 from .cargo import CargoLedger, Freight, Visit, text
@@ -27,8 +28,15 @@ def _json(value):
 class Terminal(Facility):
     """One shared in-process facility; original Facility methods stay available.
 
-    Freight commands are atomic under the same lock as reservations. Requests
-    replay their saved response; failed commands leave no partial physical state.
+    Freight commands are atomic and replay their saved response; failed
+    commands leave no partial physical state. Most commands run start to
+    finish under the facility lock, exactly as before. ``start_unload``
+    instead works in three phases: a short locked read of its own visit's
+    records, the support-reaction arithmetic without the lock, and a short
+    locked commit that re-checks the load gate against current state and
+    writes the destination claim, the handling lease and the lift record
+    together. A failed commit undoes only that request's own partial
+    allocations, so docks sharing no resources accept lifts independently.
     State lasts for this Terminal instance, just as original reservations do.
     """
 
@@ -39,6 +47,9 @@ class Terminal(Facility):
         'relocate', 'acknowledge', 'sign_handover', 'reopen_handover', 'clear_bay', 'depart',
     })
 
+    _ROLLBACK = ('_cargo', '_floor', '_fleet', '_lifts', '_reservations',
+                 '_occupied', '_last_completion')
+
     def __init__(self, docks, zones, units, operators):
         super().__init__(docks)
         self._cargo = CargoLedger()
@@ -46,29 +57,57 @@ class Terminal(Facility):
         self._fleet = Fleet(tuple(units), tuple(operators))
         self._lifts = LiftLedger()
         self._requests = {}
+        self._inflight = {}
 
     def perform(self, action, request_id, **arguments):
         text(request_id, 'request ID')
         if action not in self._COMMANDS:
             raise ValueError('unknown freight command')
         payload = json.dumps(arguments, default=_json, sort_keys=True, allow_nan=False)
-        with self._lock:
-            previous = self._requests.get(request_id)
-            if previous is not None:
-                if previous[:2] != (action, payload):
+        while True:
+            with self._lock:
+                previous = self._requests.get(request_id)
+                if previous is not None:
+                    if previous[:2] != (action, payload):
+                        raise Rejected('request_conflict')
+                    return deepcopy(previous[2])
+                running = self._inflight.get(request_id)
+                if running is None:
+                    event = Event()
+                    self._inflight[request_id] = (action, payload, event)
+                    break
+                if running[:2] != (action, payload):
                     raise Rejected('request_conflict')
-                return deepcopy(previous[2])
-            names = ('_cargo', '_floor', '_fleet', '_lifts', '_reservations',
-                     '_occupied', '_last_completion')
-            before = {name: deepcopy(getattr(self, name)) for name in names}
+            # An identical request is already executing; wait for its record
+            # without holding the lock, then replay or retry as the executor.
+            running[2].wait()
+        try:
+            result = self._execute(action, arguments)
+        except BaseException:
+            with self._lock:
+                self._inflight.pop(request_id, None)
+                event.set()
+            raise
+        with self._lock:
+            self._inflight.pop(request_id, None)
+            self._requests[request_id] = (action, payload, deepcopy(result))
+            event.set()
+            return deepcopy(result)
+
+    def _execute(self, action, arguments):
+        if action == 'start_unload':
+            # Locks only around the short read and commit phases; the support
+            # calculation in between runs without the facility lock.
+            return self._do_start_unload(**arguments)
+        with self._lock:
+            before = {name: deepcopy(getattr(self, name)) for name in self._ROLLBACK}
             try:
                 result = getattr(self, '_do_' + action)(**arguments)
             except BaseException:
                 for name, value in before.items():
                     setattr(self, name, value)
                 raise
-            self._requests[request_id] = (action, payload, deepcopy(result))
-            return deepcopy(result)
+            return result
 
     def _at(self, visit_id, at, working=True):
         at = utc(at)
@@ -167,25 +206,60 @@ class Terminal(Facility):
         self._fleet.inspect(unit_id, at, expires, passed, evidence)
         return dict(unit=unit_id, at=utc(at), passed=passed)
 
-    def _do_start_unload(self, visit_id, item_id, movement_id, destination,
-                         unit_id, operator_id, at):
-        visit, at = self._at(visit_id, at)
+    def _unload_gate(self, visit_id, item_id, at):
+        """Lift preconditions, checked both when preparing and when committing.
+
+        Runs under the facility lock and reads only this visit's records plus
+        the shared ledgers' current values; nothing is copied or expanded.
+        Returns the visit, the freight row and the on-vehicle cargo list.
+        """
+        visit = self._cargo.visit(visit_id)
+        if at < visit.last_action:
+            raise Rejected('freight_action_before_previous_action')
         self._ready_at(visit, at)
         freight = self._cargo.item(visit_id, item_id)
-        if any(row.state == 'declared' for row in self._freight(visit)):
+        rows = [self._cargo.freight[key] for key in visit.cargo_ids]
+        if any(row.state == 'declared' for row in rows):
             raise Rejected('count_entire_manifest_before_lifting')
         if freight.state != 'on_vehicle':
             raise Rejected('cargo_is_not_available_on_vehicle')
         if any(move.state in ('lifting', 'paused') for move in self._movements(visit)):
             raise Rejected('another_lift_is_unresolved_on_this_vehicle')
-        current = self._on_vehicle(visit)
+        current = [row.cargo for row in rows if row.state in ('on_vehicle', 'retained')]
+        return visit, freight, current
+
+    def _do_start_unload(self, visit_id, item_id, movement_id, destination,
+                         unit_id, operator_id, at):
+        at = utc(at)
+        # Prepare: gather this visit's own records under the lock. Unrelated
+        # visits and their freight are neither copied nor expanded for this.
+        with self._lock:
+            visit, freight, current = self._unload_gate(visit_id, item_id, at)
+            prepared = frozenset(item.id for item in current)
+        # The support arithmetic runs without the facility lock on immutable
+        # cargo values, so docks sharing no resources keep accepting work.
         self._check_supports(visit, current)
         after = self._check_supports(visit, [item for item in current if item.id != item_id])
-        self._floor.claim(movement_id, destination, freight.cargo)
-        self._fleet.acquire(movement_id, unit_id, operator_id, freight.cargo.mass_kg, at)
-        move = self._lifts.start(movement_id, visit_id, item_id, destination, at)
-        freight.state, freight.location = 'in_motion', f'movement:{movement_id}'
-        return dict(movement=move.snapshot(), remaining_vehicle=after)
+        # Commit against current state under the lock; undo only this
+        # request's own partial allocations if a step fails.
+        with self._lock:
+            visit, freight, current = self._unload_gate(visit_id, item_id, at)
+            if frozenset(item.id for item in current) != prepared:
+                raise Rejected('vehicle_load_changed_while_preparing_lift')
+            self._floor.claim(movement_id, destination, freight.cargo)
+            try:
+                self._fleet.acquire(movement_id, unit_id, operator_id, freight.cargo.mass_kg, at)
+                try:
+                    move = self._lifts.start(movement_id, visit_id, item_id, destination, at)
+                except BaseException:
+                    self._fleet.release(movement_id)
+                    raise
+            except BaseException:
+                self._floor.release_claim(movement_id)
+                raise
+            freight.state, freight.location = 'in_motion', f'movement:{movement_id}'
+            visit.last_action = at
+            return dict(movement=move.snapshot(), remaining_vehicle=after)
 
     def _movement(self, movement_id, at):
         move = self._lifts.movements[movement_id]

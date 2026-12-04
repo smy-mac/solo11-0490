@@ -29,7 +29,9 @@ Run the baseline with `python -m unittest`.
 continue using `Facility` without freight records. A `Terminal` reservation can
 also complete normally until an occupied reservation has an opened freight visit;
 after that the vehicle must leave through the recorded cargo handover and bay
-clearance procedure. Reservation, dock evidence and freight writes share one lock.
+clearance procedure. Reservation, dock evidence and freight writes share one
+lock; `start_unload` holds it only while reading and committing, not while
+computing support reactions.
 
 The freight service has separate business ledgers:
 
@@ -67,6 +69,22 @@ input returns the original response even after the cargo advances. Changing the
 action or input for a saved ID is refused. Rejected writes restore every affected
 ledger and leave the same request ID available for corrected input. Query results
 are detached snapshots and cannot mutate terminal state.
+
+`start_unload` does not hold the facility-wide lock while it computes vehicle
+support reactions. It reads its own visit's records under the lock, computes
+the reactions without it, then commits under the lock: the load gate is
+re-checked against current state and the destination claim, the handling lease
+and the lift record are written together, undoing only that request's own
+partial allocations if a step fails. Contention for a mobile unit or operator
+is decided at commit time — the first lift to commit keeps them, and a later
+commit for the same unit or operator is refused — so docks that share no
+resources accept lifts independently, and one unit or operator still serves at
+most one unresolved lift. A lift that is still being prepared has no movement,
+claim or lease and blocks no other dock. If the destination closes or a newly
+recorded inspection fails at the lift time while the lift is being prepared,
+the commit refuses instead of trusting the prepared view. Concurrent
+deliveries of one request ID keep the replay and conflict rules: identical
+input waits for and replays the single execution, different input is refused.
 
 | Action | Arguments |
 |---|---|
